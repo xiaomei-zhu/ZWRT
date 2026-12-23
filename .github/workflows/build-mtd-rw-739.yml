@@ -1,0 +1,86 @@
+name: Build mtd-rw.ko for ZWRT Linux 7.3.9
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-mtd-rw-739.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout 7.3.9 ZWRT source
+        uses: actions/checkout@v4
+        with:
+          repository: fxfall/ZWRT
+          ref: 7ed52d73613356e5d33b78e6d1561c721df80dd1
+          path: zwrt
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison gawk perl python3 \
+            libncurses-dev libssl-dev libelf-dev zlib1g-dev rsync wget curl \
+            file bc unzip xz-utils kmod
+
+      - name: Configure for zte/zx279133
+        working-directory: zwrt
+        run: |
+          printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\n' > .config
+          make defconfig
+          grep -E '^CONFIG_(TARGET_zte|TARGET_zte_zx279133|MODULES|MODULE_UNLOAD)=' .config
+
+      - name: Build tools, toolchain and Linux 7.3.9
+        working-directory: zwrt
+        run: |
+          make -j$(nproc) tools/compile
+          make -j$(nproc) toolchain/compile
+          make -j$(nproc) target/linux/compile
+
+      - name: Compile mtd-rw external module
+        working-directory: zwrt
+        run: |
+          KDIR=$(dirname "$(find build_dir -path '*/linux-7.3.9/Module.symvers' -print -quit)")
+          GCC=$(find staging_dir -name 'aarch64-openwrt-linux-musl-gcc' -print -quit)
+          if [ -z "$KDIR" ] || [ -z "$GCC" ]; then
+            echo "::error::Kernel build dir or cross compiler not found"
+            find build_dir staging_dir -maxdepth 4 -name 'Module.symvers' -o -name '*-gcc' | head -n 40
+            exit 1
+          fi
+          CROSS="${GCC%-gcc}-"
+          echo "KDIR=$KDIR"
+          echo "CROSS=$CROSS"
+          mkdir -p "$GITHUB_WORKSPACE/mtd-rw-src"
+          curl -fsSL https://raw.githubusercontent.com/jclehner/mtd-rw/master/mtd-rw.c \
+            -o "$GITHUB_WORKSPACE/mtd-rw-src/mtd-rw.c"
+          printf 'obj-m += mtd-rw.o\n' > "$GITHUB_WORKSPACE/mtd-rw-src/Makefile"
+          make -C "$KDIR" M="$GITHUB_WORKSPACE/mtd-rw-src" ARCH=arm64 CROSS_COMPILE="$CROSS" modules
+          file "$GITHUB_WORKSPACE/mtd-rw-src/mtd-rw.ko"
+          modinfo "$GITHUB_WORKSPACE/mtd-rw-src/mtd-rw.ko"
+          cp "$GITHUB_WORKSPACE/mtd-rw-src/mtd-rw.ko" "$GITHUB_WORKSPACE/mtd-rw.ko"
+
+      - name: Publish artifact to branch
+        run: |
+          base64 -w0 mtd-rw.ko > mtd-rw.ko.b64
+          {
+            modinfo mtd-rw.ko | grep -E '^(filename|version|license|vermagic|depends):'
+            file mtd-rw.ko
+            sha256sum mtd-rw.ko
+            wc -c mtd-rw.ko
+          } > build-info.txt
+          cat build-info.txt
+          git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" out
+          cd out
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B mtd-rw-739-out
+          cp ../mtd-rw.ko.b64 ../build-info.txt .
+          git add -f mtd-rw.ko.b64 build-info.txt
+          git commit -m "Add mtd-rw.ko built for Linux 7.3.9" || true
+          git push -f origin mtd-rw-739-out
